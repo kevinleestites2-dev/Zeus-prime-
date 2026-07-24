@@ -26,7 +26,7 @@ Usage (Termux):
     python zeus_prime.py --hire          # Trigger NEXUS hiring scan
 """
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __codename__ = "ZeusPrime"
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -136,6 +136,41 @@ log = logging.getLogger("ZeusPrime")
 
 
 # ###########################################################################
+
+def _atomic_write(path: Path, data: Any) -> None:
+    """Write JSON atomically — temp file + rename. Prevents corruption."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+    )
+    try:
+        json.dump(data, tmp, indent=2, default=str)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text file atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        encoding="utf-8",
+    )
+    try:
+        tmp.write(content)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
 #  SECTION 1 -- CONFIGURATION
 # ###########################################################################
 
@@ -188,10 +223,7 @@ class ZeusConfig:
         return cls()
 
     def save(self) -> None:
-        CONFIG_PATH.write_text(
-            json.dumps(asdict(self), indent=2, default=str),
-            encoding="utf-8",
-        )
+        _atomic_write(CONFIG_PATH, asdict(self))
 
 
 # ###########################################################################
@@ -237,6 +269,22 @@ class OllamaRouter:
         self.cfg = cfg
         self._available_models: Set[str] = set()
         self._last_check = 0.0
+        self._http_client: Any = None
+        self._http_lock = asyncio.Lock()
+
+    async def _get_client(self, timeout: float = 120):
+        """Shared httpx client — one session, many calls."""
+        if self._http_client is None:
+            async with self._http_lock:
+                if self._http_client is None:
+                    if HAS_HTTPX:
+                        self._http_client = httpx.AsyncClient(timeout=timeout)
+        return self._http_client
+
+    async def close(self):
+        if self._http_client:
+            await self._http_client.aclose()
+            self._http_client = None
 
     async def _refresh_models(self) -> None:
         now = time.time()
@@ -245,7 +293,7 @@ class OllamaRouter:
         self._last_check = now
         try:
             if HAS_HTTPX:
-                async with httpx.AsyncClient(timeout=5) as c:
+                async with self._get_httpx_client(timeout=5) as c:
                     r = await c.get(f"{self.cfg.ollama_host}/api/tags")
                     if r.status_code == 200:
                         data = r.json()
@@ -331,7 +379,8 @@ class OllamaRouter:
 
         try:
             if HAS_HTTPX:
-                async with httpx.AsyncClient(timeout=120) as c:
+                c = await self._get_client(timeout=120)
+                async with asyncio.Lock():  # serialise for shared client
                     r = await c.post(
                         f"{self.cfg.ollama_host}/api/generate",
                         json=payload,
@@ -359,13 +408,13 @@ class OllamaRouter:
         payload = {"model": self.cfg.model_embed, "prompt": text}
         try:
             if HAS_HTTPX:
-                async with httpx.AsyncClient(timeout=30) as c:
-                    r = await c.post(
-                        f"{self.cfg.ollama_host}/api/embeddings",
-                        json=payload,
-                    )
-                    r.raise_for_status()
-                    return r.json().get("embedding", [])
+                c = await self._get_client(timeout=30)
+                r = await c.post(
+                    f"{self.cfg.ollama_host}/api/embeddings",
+                    json=payload,
+                )
+                r.raise_for_status()
+                return r.json().get("embedding", [])
             else:
                 proc = await asyncio.create_subprocess_exec(
                     "curl", "-s", "-X", "POST",
@@ -393,14 +442,14 @@ class OllamaRouter:
             if system:
                 messages.append({"role": "system", "content": system})
             messages.append({"role": "user", "content": prompt})
-            async with httpx.AsyncClient(timeout=60) as c:
-                r = await c.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {self.cfg.openai_api_key}"},
-                    json={"model": self.cfg.cloud_model, "messages": messages},
-                )
-                r.raise_for_status()
-                return r.json()["choices"][0]["message"]["content"]
+            c = await self._get_client(timeout=60)
+            r = await c.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {self.cfg.openai_api_key}"},
+                json={"model": self.cfg.cloud_model, "messages": messages},
+            )
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]["content"]
         except Exception as exc:
             log.error("Cloud fallback failed: %s", exc)
             return f"[Error: {exc}]"
@@ -466,10 +515,7 @@ class MemoryL2UserProfile:
                 pass
 
     def _save(self) -> None:
-        self._profile_path.write_text(
-            json.dumps(self._profile, indent=2, default=str),
-            encoding="utf-8",
-        )
+        _atomic_write(self._profile_path, self._profile)
 
     def update_preference(self, key: str, value: Any) -> None:
         self._profile["preferences"][key] = value
@@ -575,7 +621,7 @@ class MemoryL3LongTerm:
         )
         self.conn.commit()
 
-    def store(
+    async def store(
         self,
         category: str,
         content: str,
@@ -584,132 +630,149 @@ class MemoryL3LongTerm:
     ) -> str:
         mem_id = f"mem-{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.utcnow().isoformat()
-        self.conn.execute(
-            "INSERT INTO memories (id, category, content, metadata, embedding, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                mem_id,
-                category,
-                content,
-                json.dumps(metadata or {}),
-                json.dumps(embedding or []),
-                now,
-            ),
-        )
-        self.conn.commit()
+
+        def _do():
+            self.conn.execute(
+                "INSERT INTO memories (id, category, content, metadata, embedding, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    mem_id, category, content,
+                    json.dumps(metadata or {}),
+                    json.dumps(embedding or []),
+                    now,
+                ),
+            )
+            self.conn.commit()
+
+        await asyncio.to_thread(_do)
         return mem_id
 
-    def search(self, query: str, limit: Optional[int] = None) -> List[Dict]:
+    async def search(self, query: str, limit: Optional[int] = None) -> List[Dict]:
         limit = limit or self.fts_limit
         safe_query = re.sub(r"[^\w\s]", "", query)
         tokens = safe_query.split()
         if not tokens:
             return []
-        fts_query = " OR ".join(tokens)
-        rows = self.conn.execute(
-            "SELECT m.id, m.category, m.content, m.metadata, m.created_at "
-            "FROM memories_fts f JOIN memories m ON f.id = m.id "
-            "WHERE memories_fts MATCH ? ORDER BY rank LIMIT ?",
-            (fts_query, limit),
-        ).fetchall()
-        results = []
-        for row in rows:
-            results.append({
-                "id": row[0],
-                "category": row[1],
-                "content": row[2],
-                "metadata": json.loads(row[3]),
-                "created_at": row[4],
-            })
-            self.conn.execute(
-                "UPDATE memories SET access_count = access_count + 1 WHERE id = ?",
-                (row[0],),
-            )
-        self.conn.commit()
-        return results
 
-    def store_task(self, task_record: Dict) -> str:
+        def _do():
+            fts_query = " OR ".join(tokens)
+            rows = self.conn.execute(
+                "SELECT m.id, m.category, m.content, m.metadata, m.created_at "
+                "FROM memories_fts f JOIN memories m ON f.id = m.id "
+                "WHERE memories_fts MATCH ? ORDER BY rank LIMIT ?",
+                (fts_query, limit),
+            ).fetchall()
+            results = []
+            for row in rows:
+                results.append({
+                    "id": row[0], "category": row[1],
+                    "content": row[2],
+                    "metadata": json.loads(row[3]),
+                    "created_at": row[4],
+                })
+                self.conn.execute(
+                    "UPDATE memories SET access_count = access_count + 1 WHERE id = ?",
+                    (row[0],),
+                )
+            self.conn.commit()
+            return results
+
+        return await asyncio.to_thread(_do)
+
+    async def store_task(self, task_record: Dict) -> str:
         task_id = f"task-{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.utcnow().isoformat()
-        self.conn.execute(
-            "INSERT INTO task_history "
-            "(id, task, result, tool_calls, self_corrections, user_corrections, "
-            "duration_s, skill_extracted, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                task_id,
-                task_record.get("task", ""),
-                task_record.get("result", ""),
-                task_record.get("tool_calls", 0),
-                task_record.get("self_corrections", 0),
-                task_record.get("user_corrections", 0),
-                task_record.get("duration_s", 0),
-                task_record.get("skill_extracted", 0),
-                now,
-            ),
-        )
-        self.conn.commit()
+
+        def _do():
+            self.conn.execute(
+                "INSERT INTO task_history "
+                "(id, task, result, tool_calls, self_corrections, user_corrections, "
+                "duration_s, skill_extracted, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    task_id, task_record.get("task", ""),
+                    task_record.get("result", ""),
+                    task_record.get("tool_calls", 0),
+                    task_record.get("self_corrections", 0),
+                    task_record.get("user_corrections", 0),
+                    task_record.get("duration_s", 0),
+                    task_record.get("skill_extracted", 0),
+                    now,
+                ),
+            )
+            self.conn.commit()
+
+        await asyncio.to_thread(_do)
         return task_id
 
-    def store_reflection(self, reflection: Dict) -> str:
+    async def store_reflection(self, reflection: Dict) -> str:
         ref_id = f"ref-{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.utcnow().isoformat()
-        self.conn.execute(
-            "INSERT INTO reflections "
-            "(id, type, trigger_task_id, insight, principles, procedures, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                ref_id,
-                reflection.get("type", "principle"),
-                reflection.get("trigger_task_id", ""),
-                reflection.get("insight", ""),
-                json.dumps(reflection.get("principles", [])),
-                json.dumps(reflection.get("procedures", [])),
-                now,
-            ),
-        )
-        self.conn.commit()
+
+        def _do():
+            self.conn.execute(
+                "INSERT INTO reflections "
+                "(id, type, trigger_task_id, insight, principles, procedures, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ref_id, reflection.get("type", "principle"),
+                    reflection.get("trigger_task_id", ""),
+                    reflection.get("insight", ""),
+                    json.dumps(reflection.get("principles", [])),
+                    json.dumps(reflection.get("procedures", [])),
+                    now,
+                ),
+            )
+            self.conn.commit()
+
+        await asyncio.to_thread(_do)
         return ref_id
 
-    def get_recent_tasks(self, limit: int = 10) -> List[Dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM task_history ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        cols = [
-            "id", "task", "result", "tool_calls", "self_corrections",
-            "user_corrections", "duration_s", "skill_extracted", "created_at",
-        ]
-        return [dict(zip(cols, row)) for row in rows]
-
-    def get_reflections(self, ref_type: Optional[str] = None, limit: int = 20) -> List[Dict]:
-        if ref_type:
+    async def get_recent_tasks(self, limit: int = 10) -> List[Dict]:
+        def _do():
             rows = self.conn.execute(
-                "SELECT * FROM reflections WHERE type = ? ORDER BY created_at DESC LIMIT ?",
-                (ref_type, limit),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                "SELECT * FROM reflections ORDER BY created_at DESC LIMIT ?",
+                "SELECT * FROM task_history ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        cols = [
-            "id", "type", "trigger_task_id", "insight",
-            "principles", "procedures", "created_at",
-        ]
-        results = []
-        for row in rows:
-            d = dict(zip(cols, row))
-            d["principles"] = json.loads(d["principles"])
-            d["procedures"] = json.loads(d["procedures"])
-            results.append(d)
-        return results
+            cols = [
+                "id", "task", "result", "tool_calls", "self_corrections",
+                "user_corrections", "duration_s", "skill_extracted", "created_at",
+            ]
+            return [dict(zip(cols, row)) for row in rows]
+        return await asyncio.to_thread(_do)
 
-    def stats(self) -> Dict[str, int]:
-        mem_count = self.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-        task_count = self.conn.execute("SELECT COUNT(*) FROM task_history").fetchone()[0]
-        ref_count = self.conn.execute("SELECT COUNT(*) FROM reflections").fetchone()[0]
-        return {"memories": mem_count, "tasks": task_count, "reflections": ref_count}
+    async def get_reflections(self, ref_type: Optional[str] = None, limit: int = 20) -> List[Dict]:
+        def _do():
+            if ref_type:
+                rows = self.conn.execute(
+                    "SELECT * FROM reflections WHERE type = ? ORDER BY created_at DESC LIMIT ?",
+                    (ref_type, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM reflections ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            cols = [
+                "id", "type", "trigger_task_id", "insight",
+                "principles", "procedures", "created_at",
+            ]
+            results = []
+            for row in rows:
+                d = dict(zip(cols, row))
+                d["principles"] = json.loads(d["principles"])
+                d["procedures"] = json.loads(d["procedures"])
+                results.append(d)
+            return results
+        return await asyncio.to_thread(_do)
+
+    async def stats(self) -> Dict[str, int]:
+        def _do():
+            mem_count = self.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            task_count = self.conn.execute("SELECT COUNT(*) FROM task_history").fetchone()[0]
+            ref_count = self.conn.execute("SELECT COUNT(*) FROM reflections").fetchone()[0]
+            return {"memories": mem_count, "tasks": task_count, "reflections": ref_count}
+        return await asyncio.to_thread(_do)
 
 
 class MemoryL4SkillsLibrary:
@@ -756,7 +819,7 @@ class MemoryL4SkillsLibrary:
 
     def save_skill(self, name: str, content: str) -> Path:
         fp = self.skills_dir / f"{name}.md"
-        fp.write_text(content, encoding="utf-8")
+        _atomic_write_text(fp, content)
         self._rebuild_index()
         log.info("Skill saved: %s", name)
         return fp
@@ -782,11 +845,11 @@ class FourLayerMemory:
         self.l3 = MemoryL3LongTerm(fts_limit=cfg.l3_fts_limit)
         self.l4 = MemoryL4SkillsLibrary()
 
-    def build_context(self, query: str = "") -> str:
+    async def build_context(self, query: str = "") -> str:
         parts = ["=== L1 Core ===", self.l1.render()]
         parts += ["", "=== L2 User Profile ===", self.l2.render()]
         if query:
-            results = self.l3.search(query, limit=5)
+            results = await self.l3.search(query, limit=5)
             if results:
                 parts += ["", "=== L3 Relevant Memories ==="]
                 for r in results:
@@ -794,11 +857,12 @@ class FourLayerMemory:
         parts += ["", "=== L4 Available Skills ===", self.l4.render_index()]
         return "\n".join(parts)
 
-    def stats(self) -> Dict:
+    async def stats(self) -> Dict:
+        l3_stats = await self.l3.stats()
         return {
             "l1_entries": len(self.l1._data),
             "l1_frozen": self.l1._frozen,
-            "l3": self.l3.stats(),
+            "l3": l3_stats,
             "l4_skills": len(self.l4.list_names()),
         }
 
@@ -832,14 +896,9 @@ class MARSEngine:
                 pass
 
     def _save(self) -> None:
-        MARS_LOG_PATH.write_text(
-            json.dumps(
-                {"principles": self._principles, "procedures": self._procedures},
-                indent=2,
-                default=str,
-            ),
-            encoding="utf-8",
-        )
+        _atomic_write(MARS_LOG_PATH, {
+            "principles": self._principles, "procedures": self._procedures,
+        })
 
     async def reflect_on_failure(self, task: str, error: str, context: str = "") -> Dict:
         prompt = (
@@ -862,7 +921,7 @@ class MARSEngine:
         self._principles.append(principle)
         self._save()
 
-        self.memory.l3.store_reflection({
+        await self.memory.l3.store_reflection({
             "type": "principle",
             "trigger_task_id": task[:100],
             "insight": principle.get("principle", ""),
@@ -896,7 +955,7 @@ class MARSEngine:
         self._procedures.append(procedure)
         self._save()
 
-        self.memory.l3.store_reflection({
+        await self.memory.l3.store_reflection({
             "type": "procedure",
             "trigger_task_id": task[:100],
             "insight": procedure.get("procedure_name", ""),
@@ -1027,7 +1086,7 @@ class SkillExtractor:
         self.memory.l4.save_skill(skill_name, skill_md)
         record.skill_extracted = True
 
-        self.memory.l3.store(
+        await self.memory.l3.store(
             category="skill_extraction",
             content=f"Extracted skill '{skill_name}' from task: {record.task[:200]}",
             metadata={"skill_name": skill_name, "triggers": triggers},
@@ -1160,7 +1219,7 @@ class TermuxHardware:
     async def analyze_image(self, image_path: str, llm: OllamaRouter) -> str:
         if not Path(image_path).exists():
             return "[Image not found]"
-        import base64
+        # base64 imported inline when needed
         with open(image_path, "rb") as f:
             b64 = base64.b64encode(f.read()).decode("ascii")
         return await llm.generate(
@@ -1366,9 +1425,7 @@ class BayesianTrustLedger:
 
     def _save(self) -> None:
         data = {aid: asdict(ap) for aid, ap in self._ledger.items()}
-        TRUST_LEDGER_PATH.write_text(
-            json.dumps(data, indent=2, default=str), encoding="utf-8"
-        )
+        _atomic_write(TRUST_LEDGER_PATH, data)
 
     def register(self, profile: AgentProfile) -> None:
         self._ledger[profile.agent_id] = profile
@@ -1409,7 +1466,7 @@ class ShadowMind:
         self.memory = memory
 
     async def intuition(self, task: str, context: str = "") -> str:
-        memories = self.memory.l3.search(task, limit=5)
+        memories = await self.memory.l3.search(task, limit=5)
         mem_context = "\n".join(m["content"][:150] for m in memories)
 
         prompt = (
@@ -1464,7 +1521,7 @@ class NEXUSHiring:
         self.shadow_mind = ShadowMind(llm, memory)
 
     async def talent_scout_scan(self) -> List[Dict]:
-        recent_tasks = self.memory.l3.get_recent_tasks(limit=20)
+        recent_tasks = await self.memory.l3.get_recent_tasks(limit=20)
         if not recent_tasks:
             return []
 
@@ -1608,6 +1665,24 @@ class NEXUSHiring:
 
 
 # ###########################################################################
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text file atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        encoding="utf-8",
+    )
+    try:
+        tmp.write(content)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
 #  SECTION 10 -- HYPERAGENT ARCHITECTURE  (Feature 2)
 # ###########################################################################
 
@@ -1628,10 +1703,7 @@ class MetaImprovementLog:
                 pass
 
     def _save(self) -> None:
-        META_IMPROVEMENT_PATH.write_text(
-            json.dumps(self._improvements, indent=2, default=str),
-            encoding="utf-8",
-        )
+        _atomic_write(META_IMPROVEMENT_PATH, self._improvements)
 
     def record(self, improvement: Dict) -> None:
         improvement["timestamp"] = datetime.datetime.utcnow().isoformat()
@@ -1674,7 +1746,7 @@ class TaskAgent:
                 record.steps.append(f"Matched skill: {best_skill}")
                 system_prompt += f"\n\nRelevant skill:\n{skill_content}"
 
-        context = self.memory.build_context(task)
+        context = await self.memory.build_context(task)
         full_system = (
             f"You are ZeusPrime Task Agent. Complete the user's task.\n\n"
             f"Memory context:\n{context}\n\n"
@@ -1688,7 +1760,7 @@ class TaskAgent:
         record.duration_s = time.time() - start_time
         record.success = True
 
-        self.memory.l3.store(
+        await self.memory.l3.store(
             category="conversation",
             content=f"User: {task[:200]}\nAgent: {response[:300]}",
         )
@@ -1777,7 +1849,7 @@ class MetaAgent:
             except Exception as exc:
                 log.error("Meta strategy %s failed: %s", strategy.__name__, exc)
 
-        self.memory.l3.store_task({
+        await self.memory.l3.store_task({
             "task": record.task,
             "result": record.result[:500],
             "tool_calls": record.tool_calls,
@@ -1861,6 +1933,24 @@ class MetaAgent:
 
 
 # ###########################################################################
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text file atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        encoding="utf-8",
+    )
+    try:
+        tmp.write(content)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
 #  SECTION 11 -- PANTHEON TOOLS  (Feature 10)
 # ###########################################################################
 
@@ -1915,7 +2005,8 @@ async def tool_web_search(args: Dict) -> str:
     if not HAS_HTTPX:
         return await tool_bash({"command": f"curl -s 'https://api.duckduckgo.com/?q={query}&format=json'"})
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
+        c = httpx.AsyncClient(timeout=15)
+        async with c:
             r = await c.get(
                 "https://api.duckduckgo.com/",
                 params={"q": query, "format": "json"},
@@ -1939,7 +2030,8 @@ async def tool_web_get(args: Dict) -> str:
     if not HAS_HTTPX:
         return await tool_bash({"command": f"curl -sL '{url}' | head -c 5000"})
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as c:
+        c = httpx.AsyncClient(timeout=15, follow_redirects=True)
+        async with c:
             r = await c.get(url)
             return r.text[:5000]
     except Exception as exc:
@@ -1955,7 +2047,8 @@ async def tool_telegram_send(args: Dict) -> str:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     if HAS_HTTPX:
         try:
-            async with httpx.AsyncClient(timeout=10) as c:
+            c = httpx.AsyncClient(timeout=10)
+            async with c:
                 r = await c.post(url, json={"chat_id": chat_id, "text": text})
                 return r.text
         except Exception as exc:
@@ -1992,6 +2085,24 @@ PANTHEON_TOOLS: Dict[str, Callable] = {
 
 
 # ###########################################################################
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text file atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        encoding="utf-8",
+    )
+    try:
+        tmp.write(content)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
 #  SECTION 12 -- OFFLINE VOICE  (Feature 11)
 # ###########################################################################
 
@@ -2100,6 +2211,24 @@ class OfflineVoice:
 
 
 # ###########################################################################
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text file atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        encoding="utf-8",
+    )
+    try:
+        tmp.write(content)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
 #  SECTION 13 -- ZEUS PRIME ORCHESTRATOR
 # ###########################################################################
 
@@ -2197,6 +2326,14 @@ class ZeusPrime:
     async def stop(self) -> None:
         log.info("Stopping ZeusPrime... Stats: %s", json.dumps(self._stats))
         self._running = False
+        try:
+            await self.llm.close()
+        except Exception:
+            pass
+        try:
+            self.memory.l3.conn.close()
+        except Exception:
+            pass
 
     async def process(self, user_input: str) -> str:
         if not self._running:
@@ -2287,7 +2424,7 @@ class ZeusPrime:
         return f"Unknown command: {command}. Type /help for available commands."
 
     async def _cmd_status(self, _: str = "") -> str:
-        mem_stats = self.memory.stats()
+        mem_stats = await self.memory.stats()
         agents = self.nexus.trust_ledger.get_all()
         lines = [
             f"=== ZeusPrime v{__version__} ===",
@@ -2312,14 +2449,14 @@ class ZeusPrime:
 
     async def _cmd_memory(self, query: str = "") -> str:
         if query:
-            results = self.memory.l3.search(query)
+            results = await self.memory.l3.search(query)
             if not results:
                 return f"No memories matching '{query}'"
             lines = [f"Found {len(results)} memories:"]
             for r in results:
                 lines.append(f"  [{r['category']}] {r['content'][:120]}")
             return "\n".join(lines)
-        return self.memory.build_context()
+        return await self.memory.build_context()
 
     async def _cmd_skills(self, _: str = "") -> str:
         names = self.memory.l4.list_names()
@@ -2407,7 +2544,7 @@ class ZeusPrime:
         return "\n".join(lines)
 
     async def _cmd_reflect(self, _: str = "") -> str:
-        reflections = self.memory.l3.get_reflections(limit=10)
+        reflections = await self.memory.l3.get_reflections(limit=10)
         if not reflections:
             return "No reflections yet. Complete tasks to generate MARS reflections."
         lines = ["Recent MARS Reflections:"]
@@ -2520,6 +2657,24 @@ class ZeusPrime:
 
 
 # ###########################################################################
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text file atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        encoding="utf-8",
+    )
+    try:
+        tmp.write(content)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
 #  SECTION 14 -- VOICE INTERACTIVE LOOP
 # ###########################################################################
 
@@ -2554,6 +2709,24 @@ async def voice_loop(zeus: ZeusPrime) -> None:
 
 
 # ###########################################################################
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text file atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        encoding="utf-8",
+    )
+    try:
+        tmp.write(content)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
 #  SECTION 15 -- CLI INTERACTIVE LOOP
 # ###########################################################################
 
@@ -2601,6 +2774,24 @@ async def cli_loop(zeus: ZeusPrime) -> None:
 
 
 # ###########################################################################
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text file atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", dir=str(path.parent),
+        prefix="." + path.name + ".", suffix=".tmp", delete=False,
+        encoding="utf-8",
+    )
+    try:
+        tmp.write(content)
+        tmp.flush(); os.fsync(tmp.fileno()); tmp.close()
+        os.replace(tmp.name, str(path))
+    except Exception:
+        try: os.unlink(tmp.name)
+        except Exception: pass
+        raise
+
 #  SECTION 16 -- MAIN ENTRY POINT
 # ###########################################################################
 

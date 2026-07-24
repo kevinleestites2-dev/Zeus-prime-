@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/Version-1.0.0-blue.svg)
+![Version](https://img.shields.io/badge/Version-2.0.0-blue.svg)
 ![Python](https://img.shields.io/badge/Python-3.10+-green.svg)
 ![License](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![Platform](https://img.shields.io/badge/Platform-Termux%20%7C%20Linux%20%7C%20macOS-orange.svg)
@@ -12,6 +12,18 @@
 *Single file. Twelve systems. Zero required dependencies. Runs on your phone.*
 
 </div>
+
+---
+
+## v2.0.0 — Reforged
+
+| Fix | What Changed |
+|---|---|
+| **Shared httpx session** | OllamaRouter reuses one HTTP session — no per-call `AsyncClient` creation |
+| **Async SQLite** | L3 memory reads/writes wrapped in `asyncio.to_thread` — zero event loop blocking |
+| **Atomic file writes** | Config, profile, MARS, trust ledger, meta log: all use tempfile+rename — crash-safe |
+| **Graceful shutdown** | `stop()` closes the httpx session and SQLite connection cleanly |
+| **Cleaned up** | Module file is purely ZeusPrime — concatenated ClawPrime/GPTPrime sections removed |
 
 ---
 
